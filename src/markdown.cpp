@@ -70,6 +70,7 @@ struct Builder {
     std::vector<ImageBlock> images;
     std::vector<CodeBlock> codeBlocks;
     std::vector<CodeSpan> codeSpans;
+    std::vector<TableBlock> tables;
 
     void Append(std::string_view value, Style style) {
         text.append(value.data(), value.size());
@@ -215,6 +216,170 @@ void AppendInline(Builder& out, std::string_view text, Style base, bool bold, bo
         out.Append(ch, EmphasisStyle(base, bold, italic));
         ++i;
     }
+}
+
+// Split only unescaped pipes outside inline code; outside pipes are optional.
+std::vector<std::string_view> TableCells(std::string_view line) {
+    line = Trim(line);
+    std::vector<std::string_view> cells;
+    size_t start = 0;
+    size_t codeTicks = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\\') {
+            ++i;
+        } else if (line[i] == '`') {
+            size_t end = i + 1;
+            while (end < line.size() && line[end] == '`') ++end;
+            const size_t ticks = end - i;
+            if (codeTicks == 0) codeTicks = ticks;
+            else if (codeTicks == ticks) codeTicks = 0;
+            i = end - 1;
+        } else if (line[i] == '|' && codeTicks == 0) {
+            cells.push_back(Trim(line.substr(start, i - start)));
+            start = i + 1;
+        }
+    }
+    cells.push_back(Trim(line.substr(start)));
+    if (!line.empty() && line.front() == '|' && !cells.empty()) cells.erase(cells.begin());
+    if (start == line.size() && !cells.empty()) cells.pop_back();
+    return cells;
+}
+
+bool TableAlignment(std::string_view line, size_t columns, std::vector<int>& alignment) {
+    const auto cells = TableCells(line);
+    if (cells.size() != columns) return false;
+    alignment.clear();
+    for (auto cell : cells) {
+        const bool left = !cell.empty() && cell.front() == ':';
+        const bool right = !cell.empty() && cell.back() == ':';
+        if (left) cell.remove_prefix(1);
+        if (right && !cell.empty()) cell.remove_suffix(1);
+        if (!AllSame(cell, '-', 3)) return false;
+        alignment.push_back(right ? (left ? 0 : 1) : -1);
+    }
+    return true;
+}
+
+int CellWidth(const Builder& cell, size_t start, size_t end, const RenderOptions& options) {
+    int width = 0;
+    while (start < end) {
+        size_t next = start + 1;
+        while (next < end && cell.styles[next] == cell.styles[start]) ++next;
+        const std::string_view run(cell.text.data() + start, next - start);
+        if (options.measureText) {
+            width += options.measureText(run, static_cast<Style>(cell.styles[start]));
+        } else {
+            for (unsigned char ch : run) {
+                if ((ch & 0xC0) != 0x80) width += 7;
+            }
+        }
+        start = next;
+    }
+    return width;
+}
+
+using CellPart = std::pair<size_t, size_t>;
+
+std::vector<CellPart> WrapCell(const Builder& cell, int width, const RenderOptions& options) {
+    std::vector<CellPart> parts;
+    size_t start = 0;
+    while (start < cell.text.size()) {
+        size_t end = start;
+        size_t space = std::string::npos;
+        while (end < cell.text.size()) {
+            size_t next = end + 1;
+            while (next < cell.text.size() &&
+                   (static_cast<unsigned char>(cell.text[next]) & 0xC0) == 0x80) ++next;
+            if (end > start && CellWidth(cell, start, next, options) > width) break;
+            if (cell.text[end] == ' ') space = end;
+            end = next;
+        }
+        if (end < cell.text.size() && space != std::string::npos && space > start) end = space;
+        parts.push_back({start, end});
+        start = end;
+        while (start < cell.text.size() && cell.text[start] == ' ') ++start;
+    }
+    if (parts.empty()) parts.push_back({0, 0});
+    return parts;
+}
+
+void AppendTable(Builder& out, const std::vector<std::vector<std::string_view>>& rows,
+                 const std::vector<int>& alignment, const RenderOptions& options) {
+    const size_t columns = alignment.size();
+    const int padding = std::max(1, options.tablePadding);
+    std::vector<std::vector<Builder>> rendered(rows.size());
+    std::vector<int> widths(columns, 1);
+    for (size_t row = 0; row < rows.size(); ++row) {
+        rendered[row].resize(columns);
+        for (size_t col = 0; col < columns; ++col) {
+            Builder& cell = rendered[row][col];
+            if (col < rows[row].size()) {
+                std::string text(rows[row][col]);
+                std::replace(text.begin(), text.end(), '\t', ' ');
+                AppendInline(cell, text, Style::Text);
+            }
+            for (unsigned char& style : cell.styles) {
+                Style tableStyle = row == 0 ? Style::TableHeader : Style::Table;
+                if (style == Byte(Style::Link)) tableStyle = Style::TableLink;
+                else if (style == Byte(Style::Bold)) tableStyle = Style::TableHeader;
+                else if (style == Byte(Style::Italic)) {
+                    tableStyle = row == 0 ? Style::TableBoldItalic : Style::TableItalic;
+                } else if (style == Byte(Style::BoldItalic)) tableStyle = Style::TableBoldItalic;
+                style = Byte(tableStyle);
+            }
+            widths[col] = std::max(widths[col], CellWidth(cell, 0, cell.text.size(), options));
+        }
+    }
+    // Keep short columns compact and share the remaining viewport between long columns.
+    std::vector<size_t> order(columns);
+    for (size_t col = 0; col < columns; ++col) order[col] = col;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return widths[a] < widths[b]; });
+    int remaining = std::max(static_cast<int>(columns),
+                            options.maxImageWidth - static_cast<int>(columns) * padding * 2 - 2);
+    for (size_t i = 0; i < columns; ++i) {
+        int& width = widths[order[i]];
+        width = std::min(width, remaining / static_cast<int>(columns - i));
+        remaining -= width;
+    }
+    TableBlock table;
+    table.start = out.text.size();
+    for (int width : widths) table.widths.push_back(width + padding * 2);
+    for (const auto& row : rendered) {
+        std::vector<std::vector<CellPart>> parts(columns);
+        size_t height = 1;
+        for (size_t col = 0; col < columns; ++col) {
+            parts[col] = WrapCell(row[col], widths[col], options);
+            height = std::max(height, parts[col].size());
+        }
+        for (size_t line = 0; line < height; ++line) {
+            TableLine tableLine;
+            tableLine.position = out.text.size();
+            int x = 0;
+            for (size_t col = 0; col < columns; ++col) {
+                const Builder& cell = row[col];
+                const auto [start, end] = line < parts[col].size() ? parts[col][line] : CellPart{0, 0};
+                const int gap = std::max(0, widths[col] - CellWidth(cell, start, end, options));
+                tableLine.tabStops.push_back(x + padding +
+                    (alignment[col] > 0 ? gap : alignment[col] == 0 ? gap / 2 : 0));
+                out.Append('\t', Style::Table);
+                const size_t offset = out.text.size();
+                out.text.append(cell.text, start, end - start);
+                out.styles.insert(out.styles.end(), cell.styles.begin() + start, cell.styles.begin() + end);
+                for (const Link& link : cell.links) {
+                    const size_t a = std::max(start, link.start);
+                    const size_t b = std::min(end, link.start + link.length);
+                    if (a < b) out.links.push_back({offset + a - start, b - a, link.url});
+                }
+                x += table.widths[col];
+            }
+            out.Newline(Style::Table);
+            table.lines.push_back(std::move(tableLine));
+        }
+        table.rowEnds.push_back(out.text.size());
+    }
+    table.end = out.text.size();
+    out.tables.push_back(std::move(table));
+    out.Newline();
 }
 
 bool ParseImageLine(std::string_view text, std::string_view& alt, std::string_view& url) {
@@ -398,6 +563,23 @@ Document Render(std::string_view source, const RenderOptions& options) {
         }
         lastBlank = false;
 
+        if (index + 1 < lines.size() && trimmed.find('|') != std::string_view::npos) {
+            const auto header = TableCells(trimmed);
+            std::vector<int> alignment;
+            if (!header.empty() && TableAlignment(lines[index + 1], header.size(), alignment)) {
+                std::vector<std::vector<std::string_view>> rows{header};
+                index += 2;
+                while (index < lines.size() && !Trim(lines[index]).empty() &&
+                       lines[index].find('|') != std::string_view::npos &&
+                       !IsFence(Trim(lines[index]))) {
+                    rows.push_back(TableCells(lines[index++]));
+                }
+                --index;
+                AppendTable(out, rows, alignment, options);
+                continue;
+            }
+        }
+
         // Setext heading: the next line underlines this one.
         if (index + 1 < lines.size()) {
             const std::string_view underline = Trim(lines[index + 1]);
@@ -516,7 +698,7 @@ Document Render(std::string_view source, const RenderOptions& options) {
     }
 
     return {std::move(out.text), std::move(out.styles), std::move(out.links),
-            std::move(out.images), std::move(out.codeBlocks), std::move(out.codeSpans)};
+            std::move(out.images), std::move(out.codeBlocks), std::move(out.codeSpans), std::move(out.tables)};
 }
 
 namespace {
@@ -546,6 +728,7 @@ struct PreviewState {
     std::vector<PreviewImage> images;
     std::vector<CodeBlock> codeBlocks;
     std::vector<CodeSpan> codeSpans;
+    std::vector<TableBlock> tables;
 };
 
 std::unordered_map<HWND, PreviewState*> g_previewStates;
@@ -727,7 +910,7 @@ void DrawPreviewDecorationsToDC(HWND hwnd, HDC dc) {
         return;
     }
     PreviewState& state = *found->second;
-    if (state.images.empty() && state.codeBlocks.empty() && state.codeSpans.empty()) {
+    if (state.images.empty() && state.codeBlocks.empty() && state.codeSpans.empty() && state.tables.empty()) {
         return;
     }
     Gdiplus::Graphics graphics(dc);
@@ -736,6 +919,27 @@ void DrawPreviewDecorationsToDC(HWND hwnd, HDC dc) {
     graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
 
     DrawCodeDecorations(graphics, dc, hwnd, state);
+
+    Gdiplus::Pen border(GdiColor(theme::kBorder), 1.0f);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    for (const TableBlock& table : state.tables) {
+        const int left = static_cast<int>(S(hwnd, SCI_POINTXFROMPOSITION, 0, table.start));
+        const int top = static_cast<int>(S(hwnd, SCI_POINTYFROMPOSITION, 0, table.start));
+        const int bottom = static_cast<int>(S(hwnd, SCI_POINTYFROMPOSITION, 0, table.end));
+        int right = left;
+        for (int width : table.widths) right += width;
+        graphics.DrawLine(&border, left, top, right, top);
+        int x = left;
+        graphics.DrawLine(&border, x, top, x, bottom);
+        for (int width : table.widths) {
+            x += width;
+            graphics.DrawLine(&border, x, top, x, bottom);
+        }
+        for (size_t end : table.rowEnds) {
+            const int y = static_cast<int>(S(hwnd, SCI_POINTYFROMPOSITION, 0, end));
+            graphics.DrawLine(&border, left, y, right, y);
+        }
+    }
 
     for (const PreviewImage& item : state.images) {
         const int y = static_cast<int>(
@@ -784,7 +988,8 @@ LRESULT CALLBACK PreviewSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 
 void UpdatePreviewData(HWND sci, const std::vector<ImageBlock>& blocks,
                        const std::vector<CodeBlock>& codeBlocks,
-                       const std::vector<CodeSpan>& codeSpans) {
+                       const std::vector<CodeSpan>& codeSpans,
+                       const std::vector<TableBlock>& tables) {
     auto found = g_previewStates.find(sci);
     if (found == g_previewStates.end()) {
         SetWindowSubclass(sci, PreviewSubclassProc, kPreviewSubclass, 0);
@@ -794,6 +999,7 @@ void UpdatePreviewData(HWND sci, const std::vector<ImageBlock>& blocks,
     state.images.clear();
     state.codeBlocks = codeBlocks;
     state.codeSpans = codeSpans;
+    state.tables = tables;
     if (!EnsureGdiplus()) {
         return;
     }
@@ -815,12 +1021,26 @@ void RenderToScintilla(HWND sci, std::string_view source, std::vector<Link>* lin
     if (!sci) {
         return;
     }
+    const sptr_t top = S(sci, SCI_GETFIRSTVISIBLELINE);
+    const sptr_t topLine = S(sci, SCI_DOCLINEFROMVISIBLE, static_cast<uptr_t>(top));
+    const sptr_t subLine = top - S(sci, SCI_VISIBLEFROMDOCLINE, static_cast<uptr_t>(topLine));
+    size_t topPosition = static_cast<size_t>(S(sci, SCI_POSITIONFROMLINE, topLine));
+    const size_t oldLength = static_cast<size_t>(S(sci, SCI_GETLENGTH));
+    std::string previous(oldLength + 1, '\0');
+    S(sci, SCI_GETTEXT, previous.size(), reinterpret_cast<sptr_t>(previous.data()));
+    previous.resize(oldLength);
+
     RenderOptions options = renderOptions;
     RECT client{};
     GetClientRect(sci, &client);
     const int dpi = theme::DpiOf(sci);
     const int padding = theme::Scale(24, dpi);
-    options.maxImageWidth = std::max(100, static_cast<int>(client.right) - padding * 2);
+    // An empty preview may not have its vertical scrollbar yet. Reserve its
+    // width before laying out tables so the first render fits too.
+    const int scrollbar = S(sci, SCI_GETVSCROLLBAR) != 0 &&
+                                  (GetWindowLongPtrW(sci, GWL_STYLE) & WS_VSCROLL) == 0
+                              ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0;
+    options.maxImageWidth = std::max(100, static_cast<int>(client.right) - scrollbar - padding * 2);
 
     const std::string textFont = WideToUtf8(options.textFont);
     const std::string codeFont = WideToUtf8(options.codeFont);
@@ -834,41 +1054,6 @@ void RenderToScintilla(HWND sci, std::string_view source, std::vector<Link>* lin
     S(sci, SCI_STYLESETSIZE, STYLE_DEFAULT, textSize);
     S(sci, SCI_STYLECLEARALL);
     options.lineHeight = std::max(1, static_cast<int>(S(sci, SCI_TEXTHEIGHT, 0, 0)));
-
-    Document document = Render(source, options);
-
-    // A top and bottom spacer line keep the rendered text off the window edges.
-    const size_t prefix =
-        static_cast<size_t>(std::max(1, theme::Scale(16, dpi) / options.lineHeight));
-    if (prefix > 0) {
-        document.text.insert(0, prefix, '\n');
-        document.styles.insert(document.styles.begin(), prefix, Byte(Style::Text));
-        for (Link& link : document.links) {
-            link.start += prefix;
-        }
-        for (ImageBlock& image : document.images) {
-            image.position += prefix;
-        }
-        for (CodeBlock& block : document.codeBlocks) {
-            block.start += prefix;
-            block.end += prefix;
-        }
-        for (CodeSpan& span : document.codeSpans) {
-            span.start += prefix;
-            span.end += prefix;
-        }
-    }
-    document.text.push_back('\n');
-    document.styles.push_back(Byte(Style::Text));
-
-    if (links) {
-        *links = document.links;
-    }
-    const sptr_t top = S(sci, SCI_GETFIRSTVISIBLELINE);
-    const bool wasReadOnly = S(sci, SCI_GETREADONLY) != 0;
-    if (wasReadOnly) {
-        S(sci, SCI_SETREADONLY, FALSE);
-    }
 
     const auto style = [&](Style id, COLORREF fore, COLORREF back, int size, bool bold,
                            bool italic, bool underline = false) {
@@ -895,19 +1080,91 @@ void RenderToScintilla(HWND sci, std::string_view source, std::vector<Link>* lin
     style(Style::Blank, theme::kText, theme::kBg, std::max(2, textSize / 2), false,
           false);
 
+    style(Style::Table, theme::kText, theme::kBg, textSize, false, false);
+    style(Style::TableHeader, theme::kText, theme::kBg, textSize, true, false);
+    style(Style::TableItalic, theme::kText, theme::kBg, textSize, false, true);
+    style(Style::TableBoldItalic, theme::kText, theme::kBg, textSize, true, true);
+    style(Style::TableLink, theme::kSyntaxLink, theme::kBg, textSize, false, false, true);
+    S(sci, SCI_STYLESETHOTSPOT, static_cast<int>(Style::TableLink), TRUE);
+
     const auto setFont = [&](Style id, const std::string& font) {
         S(sci, SCI_STYLESETFONT, static_cast<int>(id),
           reinterpret_cast<sptr_t>(font.c_str()));
     };
     for (int i = 0; i < static_cast<int>(Style::Count); ++i) {
         const Style id = static_cast<Style>(i);
-        setFont(id, id == Style::Code || id == Style::CodeBlock || id == Style::CodePad
+        setFont(id, id == Style::Code || id == Style::CodeBlock ||
+                            id == Style::CodePad
                        ? codeFont
                        : textFont);
     }
     S(sci, SCI_STYLESETHOTSPOT, static_cast<int>(Style::Link), TRUE);
     S(sci, SCI_STYLESETEOLFILLED, static_cast<int>(Style::CodeBlock), TRUE);
     S(sci, SCI_STYLESETEOLFILLED, static_cast<int>(Style::CodePad), TRUE);
+
+    options.tablePadding = theme::Scale(8, dpi);
+    options.measureText = [sci](std::string_view text, Style style) {
+        const std::string run(text);
+        return static_cast<int>(S(sci, SCI_TEXTWIDTH, static_cast<uptr_t>(style),
+                                  reinterpret_cast<sptr_t>(run.c_str())));
+    };
+    Document document = Render(source, options);
+
+    // A top and bottom spacer line keep the rendered text off the window edges.
+    const size_t prefix =
+        static_cast<size_t>(std::max(1, theme::Scale(16, dpi) / options.lineHeight));
+    if (prefix > 0) {
+        document.text.insert(0, prefix, '\n');
+        document.styles.insert(document.styles.begin(), prefix, Byte(Style::Text));
+        for (Link& link : document.links) {
+            link.start += prefix;
+        }
+        for (ImageBlock& image : document.images) {
+            image.position += prefix;
+        }
+        for (CodeBlock& block : document.codeBlocks) {
+            block.start += prefix;
+            block.end += prefix;
+        }
+        for (TableBlock& table : document.tables) {
+            table.start += prefix;
+            table.end += prefix;
+            for (size_t& end : table.rowEnds) end += prefix;
+            for (TableLine& line : table.lines) line.position += prefix;
+        }
+        for (CodeSpan& span : document.codeSpans) {
+            span.start += prefix;
+            span.end += prefix;
+        }
+    }
+    document.text.push_back('\n');
+    document.styles.push_back(Byte(Style::Text));
+
+    if (links) {
+        *links = document.links;
+    }
+    // Keep the same text at the top when an external edit inserts or removes
+    // content before the viewport. Positions inside the changed range clamp to it.
+    size_t prefixLength = 0;
+    while (prefixLength < previous.size() && prefixLength < document.text.size() &&
+           previous[prefixLength] == document.text[prefixLength]) ++prefixLength;
+    size_t oldEnd = previous.size();
+    size_t newEnd = document.text.size();
+    while (oldEnd > prefixLength && newEnd > prefixLength &&
+           previous[oldEnd - 1] == document.text[newEnd - 1]) {
+        --oldEnd;
+        --newEnd;
+    }
+    if (!previous.empty() && topPosition >= oldEnd) {
+        topPosition = newEnd + topPosition - oldEnd;
+    } else if (topPosition > prefixLength) {
+        topPosition = prefixLength + std::min(topPosition - prefixLength, newEnd - prefixLength);
+    }
+    topPosition = std::min(topPosition, document.text.size());
+    const bool wasReadOnly = S(sci, SCI_GETREADONLY) != 0;
+    if (wasReadOnly) {
+        S(sci, SCI_SETREADONLY, FALSE);
+    }
 
     S(sci, SCI_SETREADONLY, FALSE);
     S(sci, SCI_SETUNDOCOLLECTION, FALSE);
@@ -919,6 +1176,13 @@ void RenderToScintilla(HWND sci, std::string_view source, std::vector<Link>* lin
             S(sci, SCI_STARTSTYLING, 0);
             S(sci, SCI_SETSTYLINGEX, document.styles.size(),
               reinterpret_cast<sptr_t>(document.styles.data()));
+        }
+    }
+    for (const TableBlock& table : document.tables) {
+        for (const TableLine& line : table.lines) {
+            const uptr_t number = static_cast<uptr_t>(S(sci, SCI_LINEFROMPOSITION, line.position));
+            S(sci, SCI_CLEARTABSTOPS, number);
+            for (int stop : line.tabStops) S(sci, SCI_ADDTABSTOP, number, stop);
         }
     }
     S(sci, SCI_EMPTYUNDOBUFFER);
@@ -935,10 +1199,12 @@ void RenderToScintilla(HWND sci, std::string_view source, std::vector<Link>* lin
     S(sci, SCI_SETCARETLINEVISIBLE, FALSE);
     S(sci, SCI_SETHSCROLLBAR, FALSE);
     S(sci, SCI_GOTOPOS, 0);
-    UpdatePreviewData(sci, document.images, document.codeBlocks, document.codeSpans);
-    const sptr_t lineCount = std::max<sptr_t>(1, S(sci, SCI_GETLINECOUNT));
-    S(sci, SCI_SETFIRSTVISIBLELINE,
-      static_cast<uptr_t>(std::min<sptr_t>(std::max<sptr_t>(0, top), lineCount - 1)));
+    UpdatePreviewData(sci, document.images, document.codeBlocks, document.codeSpans, document.tables);
+    const sptr_t restoredLine = S(sci, SCI_LINEFROMPOSITION, topPosition);
+    // Finish pending wrapping before restoring a document line and its wrapped
+    // subline. Restoring a display-line number early lets the next paint move it.
+    S(sci, SCI_ENSUREVISIBLE, static_cast<uptr_t>(S(sci, SCI_GETLINECOUNT) - 1));
+    S(sci, SCI_SCROLLVERTICAL, static_cast<uptr_t>(restoredLine), subLine);
 }
 
 }  // namespace markdown

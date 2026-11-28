@@ -1005,6 +1005,36 @@ int x = 1;
                   doc.text.substr(doc.links[0].start, doc.links[0].length) == "site",
               "markdown.links");
 
+    const auto table = markdown::Render(
+        "| Name | Qty | Kind |\r\n| :--- | ---: | :---: |\r\n"
+        "| **Tea** | 2 | hot |\r\n| [coffee](coffee.md) | 10 | iced |\r\n");
+    log.check(table.tables.size() == 1 && table.tables[0].rowEnds.size() == 3 &&
+                  table.tables[0].widths.size() == 3 &&
+                  table.tables[0].lines[1].tabStops[1] > table.tables[0].lines[0].tabStops[1] &&
+                  table.text.find("---") == std::string::npos &&
+                  table.text.find("\tTea\t2\thot") != std::string::npos &&
+                  table.text.size() == table.styles.size(),
+              "markdown.table.grid.alignment");
+    log.check(table.styles[table.text.find("Name")] ==
+                  static_cast<unsigned char>(markdown::Style::TableHeader) &&
+                  table.links.size() == 1 && table.links[0].url == "coffee.md" &&
+                  table.text.substr(table.links[0].start, table.links[0].length) == "coffee",
+              "markdown.table.styles.links");
+    const auto optionalPipes = markdown::Render(
+        "Name | Value\n--- | ---\none\\|two | `a|b`\nshort |\nlong | x | ignored\n\nafter\n");
+    log.check(optionalPipes.text.find("one|two") != std::string::npos &&
+                  optionalPipes.text.find("a|b") != std::string::npos &&
+                  optionalPipes.text.find("ignored") == std::string::npos &&
+                  optionalPipes.text.find("after") != std::string::npos &&
+                  optionalPipes.text.size() == optionalPipes.styles.size(),
+              "markdown.table.cells");
+    const auto noTable = markdown::Render(
+        "a | b\n--- | nope\n\n```\na | b\n--- | ---\n```\n");
+    log.check(noTable.tables.empty() &&
+                  noTable.text.find("--- | nope") != std::string::npos &&
+                  noTable.text.find("--- | ---") != std::string::npos,
+              "markdown.table.reject.and.fence");
+
     static const char pixelPngBytes[] =
         "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
         "\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\xda" "c\xfc\xcf\xc0P"
@@ -1058,6 +1088,111 @@ int x = 1;
         log.check(std::string(textFont) == "Segoe UI" &&
                       std::string(codeFont) == "Cascadia Mono",
                   "markdown.fonts");
+        SetWindowPos(sci, nullptr, 0, 0, 700, 500, SWP_NOZORDER | SWP_NOACTIVATE);
+        std::vector<markdown::Link> tableLinks;
+        markdown::RenderToScintilla(sci, "| A | B |\n| --- | ---: |\n| x | [y](local.md) |\n",
+                                    &tableLinks, previewOptions);
+        char tableFont[64]{};
+        SendMessageW(sci, SCI_STYLEGETFONT, static_cast<WPARAM>(markdown::Style::Table),
+                     reinterpret_cast<LPARAM>(tableFont));
+        const std::string tableText = editor::GetText(sci);
+        log.check(std::string(tableFont) == "Segoe UI" &&
+                      tableText.find("\tA\tB") != std::string::npos &&
+                      tableLinks.size() == 1 &&
+                      tableText.substr(tableLinks[0].start, tableLinks[0].length) == "y" &&
+                      SendMessageW(sci, SCI_STYLEGETHOTSPOT,
+                                   static_cast<WPARAM>(markdown::Style::TableLink), 0) != 0,
+                  "markdown.table.preview");
+        const std::string checklist = R"MD(| Point | Status | Requirement | Assessment / remaining check |
+|---|---|---|---|
+| **1.1.1** | 🟢 **MATCH** | Introduction to user-data rules. | No separate defect found. Necessary gameplay saves and VK launch data are identified; this introductory clause does not independently certify 1.1.2–1.1.10. [E1, E2] |
+| **1.1.2** | 🟡 **PARTIAL** | Explain data access and obtain consent before processing. | Standard policy is configured and describes service-related data processing. Prior acceptance was not tested with a fresh VK user. Verify that first-use flow; do not infer failure from missing in-game policy text. [E1, E2] |
+| **1.1.3** | 🟢 **MATCH** | Have documentation governing user-data processing. | VK standard privacy policy is selected in the panel and publicly accessible. Its applicability to actual hosting/logging remains part of 1.1.5. [E1] |
+| **1.1.4** | 🟡 **PARTIAL** | Configure agreement/privacy policy and restrict access to accepting users. | Both standard documents are selected. Configuration passes; first-use acceptance/enforcement and fit to actual server practices remain unverified. [E1] |
+| **1.1.5** | 🟡 **NOT VERIFIED** | Lawful processing and appropriate data protection. | Check hosting location, access-log contents/retention, access controls and legal basis. VK user ID reaches the host in launch URLs. No server configuration was inspected. [E2] |
+)MD";
+        for (int width : {480, 900, 1400}) {
+            SetWindowPos(sci, nullptr, 0, 0, width, 700, SWP_NOZORDER | SWP_NOACTIVATE);
+            markdown::RenderToScintilla(sci, checklist, nullptr, previewOptions);
+            const std::string rendered = editor::GetText(sci);
+            RECT previewClient{};
+            GetClientRect(sci, &previewClient);
+            bool fits = true;
+            bool aligned = true;
+            int expectedX[4] = {};
+            int row = 0;
+            const sptr_t count = SendMessageW(sci, SCI_GETLINECOUNT, 0, 0);
+            for (sptr_t line = 0; line < count; ++line) {
+                const size_t start = static_cast<size_t>(SendMessageW(sci, SCI_POSITIONFROMLINE, line, 0));
+                if (start >= rendered.size() || rendered[start] != '\t') continue;
+                fits = fits && SendMessageW(sci, SCI_WRAPCOUNT, line, 0) == 1;
+                const size_t end = rendered.find('\n', start);
+                size_t tab = start;
+                for (int col = 0; col < 4 && tab < end; ++col) {
+                    const int x = static_cast<int>(SendMessageW(sci, SCI_POINTXFROMPOSITION, 0, tab + 1));
+                    if (row == 0) expectedX[col] = x;
+                    else aligned = aligned && x == expectedX[col];
+                    tab = rendered.find('\t', tab + 1);
+                }
+                const int right = static_cast<int>(SendMessageW(sci, SCI_POINTXFROMPOSITION, 0, end));
+                fits = fits && right < previewClient.right - theme::Scale(24, theme::DpiOf(sci));
+                ++row;
+            }
+            log.check(fits && aligned && row > 6,
+                      "markdown.table.long.proportional." + std::to_string(width));
+        }
+        // Paint twice to exercise deferred wrapping, as an external refresh does.
+        const auto paintPreview = [&]() {
+            HDC screen = GetDC(sci);
+            HDC memory = CreateCompatibleDC(screen);
+            HBITMAP bitmap = CreateCompatibleBitmap(screen, 1400, 700);
+            HGDIOBJ old = SelectObject(memory, bitmap);
+            SendMessageW(sci, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
+            SendMessageW(sci, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
+            SelectObject(memory, old);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(sci, screen);
+        };
+        std::string scrollSource;
+        for (int i = 0; i < 80; ++i) scrollSource += "A wrapped introductory paragraph. ";
+        scrollSource += "\n\n" + checklist + checklist;
+        SetWindowPos(sci, nullptr, 0, 0, 700, 500, SWP_NOZORDER | SWP_NOACTIVATE);
+        markdown::RenderToScintilla(sci, scrollSource, nullptr, previewOptions);
+        paintPreview();
+        // A wrapped subline must survive the next paint, not just the render call.
+        SendMessageW(sci, SCI_SCROLLVERTICAL, 1, 3);
+        paintPreview();
+        const LRESULT wrappedTop = SendMessageW(sci, SCI_GETFIRSTVISIBLELINE, 0, 0);
+        markdown::RenderToScintilla(sci, scrollSource, nullptr, previewOptions);
+        paintPreview();
+        log.check(wrappedTop > 1 && SendMessageW(sci, SCI_GETFIRSTVISIBLELINE, 0, 0) == wrappedTop,
+                  "markdown.refresh.scroll.wrapped");
+        const LRESULT middleLine = SendMessageW(sci, SCI_GETLINECOUNT, 0, 0) / 2;
+        SendMessageW(sci, SCI_SCROLLVERTICAL, middleLine, 0);
+        paintPreview();
+        const LRESULT middleTop = SendMessageW(sci, SCI_GETFIRSTVISIBLELINE, 0, 0);
+        const LRESULT middlePosition = SendMessageW(sci, SCI_POSITIONFROMLINE, middleLine, 0);
+        const std::string before = editor::GetText(sci).substr(static_cast<size_t>(middlePosition), 80);
+        bool stable = true;
+        for (int i = 0; i < 3; ++i) {
+            markdown::RenderToScintilla(sci, scrollSource, nullptr, previewOptions);
+            paintPreview();
+            stable = stable && SendMessageW(sci, SCI_GETFIRSTVISIBLELINE, 0, 0) == middleTop;
+        }
+        log.check(stable, "markdown.refresh.scroll.repeated");
+        markdown::RenderToScintilla(sci, "Added outside the editor.\n\n" + scrollSource,
+                                    nullptr, previewOptions);
+        paintPreview();
+        const LRESULT addedTop = SendMessageW(sci, SCI_GETFIRSTVISIBLELINE, 0, 0);
+        const LRESULT addedLine = SendMessageW(sci, SCI_DOCLINEFROMVISIBLE, addedTop, 0);
+        const LRESULT addedPosition = SendMessageW(sci, SCI_POSITIONFROMLINE, addedLine, 0);
+        log.check(editor::GetText(sci).substr(static_cast<size_t>(addedPosition), 80) == before,
+                  "markdown.refresh.scroll.insert.above");
+        markdown::RenderToScintilla(sci, scrollSource, nullptr, previewOptions);
+        paintPreview();
+        log.check(SendMessageW(sci, SCI_GETFIRSTVISIBLELINE, 0, 0) == middleTop,
+                  "markdown.refresh.scroll.delete.above");
         SetWindowPos(sci, nullptr, 0, 0, 700, 500, SWP_NOZORDER | SWP_NOACTIVATE);
         previewOptions.baseDirectory = dir.wstring();
         markdown::RenderToScintilla(sci, "![x](pixel.png)\n", nullptr, previewOptions);

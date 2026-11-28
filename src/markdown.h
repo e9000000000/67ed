@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +28,11 @@ enum class Style : unsigned char {
     ListBullet,
     Rule,
     Blank,
+    Table,
+    TableHeader,
+    TableItalic,
+    TableBoldItalic,
+    TableLink,
     Count,
 };
 
@@ -54,8 +60,23 @@ struct CodeSpan {
     std::string text;
 };
 
+struct TableLine {
+    size_t position = 0;
+    std::vector<int> tabStops;
+};
+
+struct TableBlock {
+    size_t start = 0;
+    size_t end = 0;
+    std::vector<int> widths;
+    std::vector<size_t> rowEnds;
+    std::vector<TableLine> lines;
+};
+
 struct RenderOptions {
     int maxImageWidth = 720;
+    int tablePadding = 8;
+    std::function<int(std::string_view, Style)> measureText;
     int lineHeight = 20;
     std::wstring baseDirectory;
     std::wstring textFont = L"Segoe UI";
@@ -71,6 +92,7 @@ struct Document {
     std::vector<ImageBlock> images;
     std::vector<CodeBlock> codeBlocks;
     std::vector<CodeSpan> codeSpans;
+    std::vector<TableBlock> tables;
 };
 
 // Converts Markdown into plain text plus per-byte style runs.
