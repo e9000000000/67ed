@@ -196,7 +196,16 @@ void TestCli(TestLog& log) {
     log.check(defaults.paths.empty() && !defaults.selfTest && defaults.megabytes == 100,
               "cli.defaults");
     const LaunchOptions files = ParseOptions({L"a.txt", L"b.txt"});
-    log.check(files.paths.size() == 2 && files.paths[1] == L"b.txt", "cli.paths");
+    log.check(files.paths.size() == 2 && files.paths[1] == FullPath(L"b.txt"), "cli.paths");
+    const std::wstring callerPath = FullPath(L"./filename.txt");
+    const LaunchOptions relative = ParseOptions({L"./filename.txt"});
+    const std::wstring payload = BuildPathPayload(relative.paths);
+    const std::wstring callerDirectory = FullPath(L".");
+    SetCurrentDirectoryW(ExeDirectory().c_str());
+    const auto handedOff = ParsePathPayload(payload.c_str(), payload.size());
+    log.check(handedOff.size() == 1 && FullPath(handedOff[0]) == callerPath,
+              "cli.relative.handoff.absolute");
+    SetCurrentDirectoryW(callerDirectory.c_str());
     const LaunchOptions self = ParseOptions({L"--selftest", L"--log", L"out.log"});
     log.check(self.selfTest && self.logPath == L"out.log", "cli.selftest");
     const LaunchOptions bench = ParseOptions({L"--bench", L"big.txt", L"--log", L"b.log"});
@@ -209,7 +218,7 @@ void TestCli(TestLog& log) {
     log.check(ParseOptions({L"--mb", L"0"}).megabytes == 100, "cli.mb.low");
     log.check(ParseOptions({L"--mb", L"99999"}).megabytes == 2048, "cli.mb.high");
     const LaunchOptions ignored = ParseOptions({L"--wat", L"--new-tab", L"keep.txt"});
-    log.check(ignored.paths.size() == 1 && ignored.paths[0] == L"keep.txt", "cli.ignored");
+    log.check(ignored.paths.size() == 1 && ignored.paths[0] == FullPath(L"keep.txt"), "cli.ignored");
     const LaunchOptions registration = ParseOptions({L"--register-default"});
     log.check(registration.registerDefaultEditor && registration.paths.empty(),
               "cli.registerdefault");
@@ -439,6 +448,13 @@ void TestFileIo(TestLog& log, const fs::path& dir) {
     LoadedFile utf8;
     std::wstring error;
     log.check(LoadFile(utf8Path.wstring(), utf8, error), "fileio.load.utf8", WideToUtf8(error));
+    const fs::path newPath = dir / "new-cli-file.txt";
+    log.check(CreateMissingFile(newPath.wstring(), error) && fs::exists(newPath) &&
+                  ReadBytes(newPath).empty(), "fileio.create.missing");
+    log.check(CreateMissingFile(utf8Path.wstring(), error) && ReadBytes(utf8Path) == utf8Bytes,
+              "fileio.create.preserves.existing");
+    log.check(!CreateMissingFile((dir / "missing-parent" / "file.txt").wstring(), error) &&
+                  !error.empty(), "fileio.create.missing.parent");
     log.check(utf8.text == "hello", "fileio.utf8.text");
     log.check(utf8.encoding == Encoding::Utf8 && utf8.bom, "fileio.utf8.bom");
     const fs::path utf8Out = dir / "utf8-out.txt";

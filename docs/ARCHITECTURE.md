@@ -22,6 +22,10 @@ One process owns one main window and all documents.
 The running instance is the server for launch handoff. There is no network
 listener and no background daemon.
 
+Command-line file paths are resolved against the launching process's working
+directory before handoff. A missing command-line file is created empty and opened;
+its parent directory must already exist. Existing files are never truncated.
+
 ## Why Scintilla
 
 Scintilla is a mature native Win32 edit control with a gap buffer, line index,

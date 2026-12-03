@@ -61,7 +61,7 @@ public:
     bool create(const std::vector<std::wstring>& initialPaths);
     int run();
 
-    void openPaths(const std::vector<std::wstring>& paths, bool forceNewTab);
+    void openPaths(const std::vector<std::wstring>& paths, bool forceNewTab, bool createMissing = false);
     HWND hwnd() const { return hwnd_; }
 
 private:

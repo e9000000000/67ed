@@ -145,6 +145,9 @@ Do not regress these without updating the plan and recording numbers.
 
 ## Conventions
 
+- After completing a task and its required checks, commit the task's changes and
+  push the current branch to its remote unless the user explicitly says otherwise.
+  Leave unrelated changes out of the commit.
 - C++20, `-Wall`-level warnings (`/W4`), RAII, `std::wstring` for UI text.
 - Prefer small focused files over a god object. `App` coordinates; it does not
   implement text layout.

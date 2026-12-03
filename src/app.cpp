@@ -304,7 +304,7 @@ bool App::create(const std::vector<std::wstring>& initialPaths) {
     }
 
     if (!initialPaths.empty()) {
-        openPaths(initialPaths, false);
+        openPaths(initialPaths, false, true);
     } else if (tabs_.empty()) {
         newTab();
     } else {
@@ -1597,13 +1597,20 @@ bool App::saveTab(Tab& tab, bool saveAs) {
     return true;
 }
 
-void App::openPaths(const std::vector<std::wstring>& paths, bool forceNewTab) {
+void App::openPaths(const std::vector<std::wstring>& paths, bool forceNewTab, bool createMissing) {
     int lastOpened = -1;
     for (const auto& path : paths) {
         if (path.empty()) {
             continue;
         }
         const std::wstring full = FullPath(path);
+        if (createMissing) {
+            std::wstring error;
+            if (!CreateMissingFile(full, error)) {
+                ShowError(hwnd_, error);
+                continue;
+            }
+        }
         if (!FileExists(full)) {
             ShowError(hwnd_, L"File not found:\n" + full);
             continue;
@@ -2315,7 +2322,7 @@ void App::handleCopyData(LPARAM lParam) {
     if (paths.empty()) {
         newTab();
     } else {
-        openPaths(paths, false);
+        openPaths(paths, false, true);
     }
 }
 

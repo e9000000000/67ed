@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "util.h"
 
 #include <cstdlib>
 
@@ -29,7 +30,8 @@ LaunchOptions ParseOptions(const std::vector<std::wstring>& args) {
         } else if (!arg.empty() && arg[0] == L'-') {
             // Unknown option.
         } else if (!arg.empty()) {
-            options.paths.push_back(arg);
+            // Resolve in the launching process, before single-instance handoff.
+            options.paths.push_back(FullPath(arg));
         }
     }
     if (options.megabytes < 1) {

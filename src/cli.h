@@ -17,5 +17,6 @@ struct LaunchOptions {
     int megabytes = 100;
 };
 
-// Parses arguments excluding the executable path. Unknown options are ignored.
+// Parses arguments excluding the executable path. File paths become absolute
+// in the caller's working directory. Unknown options are ignored.
 LaunchOptions ParseOptions(const std::vector<std::wstring>& args);

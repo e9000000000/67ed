@@ -5,6 +5,21 @@
 
 #include "util.h"
 
+bool CreateMissingFile(const std::wstring& path, std::wstring& error) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        CloseHandle(file);
+        return true;
+    }
+    const DWORD code = GetLastError();
+    if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) {
+        return true;
+    }
+    error = GetErrorText(L"Cannot create '" + path + L"'", code);
+    return false;
+}
+
 namespace {
 
 constexpr unsigned long long kMaxFileSize = 2ull * 1024ull * 1024ull * 1024ull;

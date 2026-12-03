@@ -20,6 +20,8 @@ struct LoadedFile {
 };
 
 bool LoadFile(const std::wstring& path, LoadedFile& out, std::wstring& error);
+// Creates an empty file without changing an existing file.
+bool CreateMissingFile(const std::wstring& path, std::wstring& error);
 bool SaveFile(const std::wstring& path, std::string_view utf8, Encoding encoding, bool bom, std::wstring& error);
 
 // Streams content through a writer into a temp file, then atomically replaces
